@@ -1,5 +1,8 @@
 Release notes
 -------------
+##### v1.17.0 (2026-11-29)
+`-` reject ZIP64 entries with offsets past the end of the archive (reported by @DicksonWu654)
+
 ##### v1.16.0 (2026-07-22)
 `+` fixed reading compressed entry size to prevent exploitation reported by @DumDumSu  
 `*` updated dependencies  
