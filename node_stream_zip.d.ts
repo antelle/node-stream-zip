@@ -39,6 +39,16 @@ declare namespace StreamZip {
          * @default UTF8
          */
         nameEncoding?: string;
+
+        /**
+         * Maximum uncompressed size, in bytes, allowed for a single entry read
+         * through the buffering APIs (`entryDataSync`, `entryData`) and `stream`.
+         * Entries larger than this are rejected before being read, guarding
+         * against decompression bombs. Inflation is always capped at the entry's
+         * declared uncompressed size regardless of this option.
+         * @default Infinity (no cap)
+         */
+        maxEntrySize?: number;
     }
 
     interface ZipEntry {
