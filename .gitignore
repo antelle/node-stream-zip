@@ -5,3 +5,5 @@ build/
 resources/lib
 *.log
 .tmp
+poc/
+node_modules/

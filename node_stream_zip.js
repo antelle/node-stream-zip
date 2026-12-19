@@ -141,6 +141,9 @@ const StreamZip = function (config) {
         that = this,
         entries = config.storeEntries !== false ? {} : null,
         fileName = config.file,
+        // Decompression-bomb guard (CWE-409 / CWE-400): optional absolute cap on
+        // an entry's uncompressed size for the buffering APIs. Infinity = no cap.
+        maxEntrySize = config.maxEntrySize == null ? Infinity : config.maxEntrySize,
         textDecoder = config.nameEncoding ? new TextDecoder(config.nameEncoding) : null;
 
     open();
@@ -392,12 +395,21 @@ const StreamZip = function (config) {
                 if (err) {
                     return callback(err);
                 }
+                if (entry.size > maxEntrySize) {
+                    return callback(new Error('Entry size exceeds maxEntrySize'));
+                }
                 const offset = dataOffset(entry);
                 let entryStream = new EntryDataReaderStream(fd, offset, entry.compressedSize);
                 if (entry.method === consts.STORED) {
                     // nothing to do
                 } else if (entry.method === consts.DEFLATED) {
-                    entryStream = entryStream.pipe(zlib.createInflateRaw());
+                    // Cap inflation at the declared size (or configured cap) so a
+                    // crafted entry cannot expand without bound (CWE-409 / CWE-400).
+                    entryStream = entryStream.pipe(
+                        zlib.createInflateRaw({
+                            maxOutputLength: Math.min(entry.size, maxEntrySize) + 1,
+                        })
+                    );
                 } else {
                     return callback(new Error('Unknown compression method: ' + entry.method));
                 }
@@ -425,6 +437,9 @@ const StreamZip = function (config) {
         if (err) {
             throw err;
         }
+        if (entry.size > maxEntrySize) {
+            throw new Error('Entry size exceeds maxEntrySize');
+        }
         let data = Buffer.alloc(entry.compressedSize);
         new FsRead(fd, data, 0, entry.compressedSize, dataOffset(entry), (e) => {
             err = e;
@@ -435,7 +450,12 @@ const StreamZip = function (config) {
         if (entry.method === consts.STORED) {
             // nothing to do
         } else if (entry.method === consts.DEFLATED || entry.method === consts.ENHANCED_DEFLATED) {
-            data = zlib.inflateRawSync(data);
+            // Never inflate past the declared uncompressed size (or the configured
+            // cap): a crafted entry can otherwise expand to gigabytes before the
+            // post-hoc size check runs (decompression bomb, CWE-409 / CWE-400).
+            data = zlib.inflateRawSync(data, {
+                maxOutputLength: Math.min(entry.size, maxEntrySize) + 1,
+            });
         } else {
             throw new Error('Unknown compression method: ' + entry.method);
         }
