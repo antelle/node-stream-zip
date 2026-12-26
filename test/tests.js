@@ -485,6 +485,39 @@ module.exports['async.entryData'] = async (test) => {
     test.done();
 };
 
+module.exports['close before open completes'] = function (test) {
+    test.expect(3);
+    const realFs = require('fs');
+    const opened = [];
+    const closed = [];
+    StreamZip.setFs({
+        ...realFs,
+        open(p, flags, cb) {
+            return realFs.open(p, flags, (err, fd) => {
+                if (!err) {
+                    opened.push(fd);
+                }
+                setImmediate(() => cb(err, fd));
+            });
+        },
+        close(fd, cb) {
+            closed.push(fd);
+            return realFs.close(fd, cb);
+        },
+    });
+    const zip = new StreamZip({ file: 'test/ok/store.zip' });
+    zip.on('error', () => {});
+    zip.close(() => {
+        setTimeout(() => {
+            test.equal(opened.length, 1);
+            test.equal(closed.length, 1);
+            test.equal(closed[0], opened[0]);
+            StreamZip.setFs(realFs);
+            test.done();
+        }, 100);
+    });
+};
+
 module.exports.setUp = function (done) {
     testPathTmp = basePathTmp + testNum++ + '/';
     if (!fs.existsSync(basePathTmp)) {
