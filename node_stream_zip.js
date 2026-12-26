@@ -155,6 +155,11 @@ const StreamZip = function (config) {
                     return that.emit('error', err);
                 }
                 fd = f;
+                if (closed) {
+                    return fs.close(fd, () => {
+                        fd = null;
+                    });
+                }
                 readFile();
             });
         }
