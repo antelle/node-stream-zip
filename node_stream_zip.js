@@ -136,21 +136,32 @@ const consts = {
 };
 
 const StreamZip = function (config) {
-    let fd, fileSize, chunkSize, op, centralDirectory, closed;
+    let fd, bytes, fileSize, op, centralDirectory, closed;
+    let chunkSize = config.chunkSize;
     const ready = false,
         that = this,
         entries = config.storeEntries !== false ? {} : null,
-        fileName = config.file,
+        skipEntryNameValidation = config.skipEntryNameValidation,
         textDecoder = config.nameEncoding ? new TextDecoder(config.nameEncoding) : null;
 
-    open();
+    open(config);
 
-    function open() {
-        if (config.fd) {
-            fd = config.fd;
+    function open({ file, fd: handle, buffer }) {
+        if (buffer !== undefined) {
+            if (!util.types.isUint8Array(buffer)) {
+                throw new TypeError('buffer must be a Buffer or Uint8Array');
+            }
+            if (file !== undefined || handle !== undefined) {
+                throw new TypeError('Specify only one of buffer, file or fd');
+            }
+            // Respect the view boundaries when a Buffer shares its backing store.
+            bytes = Buffer.from(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+            init(bytes.length);
+        } else if (handle) {
+            fd = handle;
             readFile();
         } else {
-            fs.open(fileName, 'r', (err, f) => {
+            fs.open(file, 'r', (err, f) => {
                 if (err) {
                     return that.emit('error', err);
                 }
@@ -165,14 +176,44 @@ const StreamZip = function (config) {
             if (err) {
                 return that.emit('error', err);
             }
-            fileSize = stat.size;
-            chunkSize = config.chunkSize || Math.round(fileSize / 1000);
-            chunkSize = Math.max(
-                Math.min(chunkSize, Math.min(128 * 1024, fileSize)),
-                Math.min(1024, fileSize)
-            );
-            readCentralDirectory();
+            init(stat.size);
         });
+    }
+
+    function init(size) {
+        fileSize = size;
+        chunkSize = chunkSize || Math.round(fileSize / 1000);
+        chunkSize = Math.max(
+            Math.min(chunkSize, Math.min(128 * 1024, fileSize)),
+            Math.min(1024, fileSize)
+        );
+        readCentralDirectory();
+    }
+
+    // The directory, entry headers and entry streams all use positional reads.
+    // Defer callbacks even for memory so listeners can be attached after construction.
+    function readAt(target, offset, length, position, callback) {
+        if (closed) {
+            const err = new Error('Archive closed');
+            if (callback) {
+                return setImmediate(callback, err, 0, target);
+            }
+            throw err;
+        }
+        if (bytes) {
+            const count =
+                position >= bytes.length
+                    ? 0
+                    : bytes.copy(target, offset, position, position + length);
+            if (callback) {
+                return setImmediate(callback, null, count, target);
+            }
+            return count;
+        }
+        if (callback) {
+            return fs.read(fd, target, offset, length, position, callback);
+        }
+        return fs.readSync(fd, target, offset, length, position);
     }
 
     function readUntilFoundCallback(err, bytesRead) {
@@ -194,22 +235,21 @@ const StreamZip = function (config) {
                 }
             }
         }
-        if (pos === minPos) {
+        if (pos < minPos) {
             return that.emit('error', new Error('Bad archive'));
         }
+        // pos is the next byte to check. A maximum-length comment puts the
+        // directory signature at minPos, so include it in the last read.
         op.lastPos = pos + 1;
         op.chunkSize *= 2;
-        if (pos <= minPos) {
-            return that.emit('error', new Error('Bad archive'));
-        }
-        const expandLength = Math.min(op.chunkSize, pos - minPos);
+        const expandLength = Math.min(op.chunkSize, op.lastPos - minPos);
         op.win.expandLeft(expandLength, readUntilFoundCallback);
     }
 
     function readCentralDirectory() {
         const totalReadLength = Math.min(consts.ENDHDR + consts.MAXFILECOMMENT, fileSize);
         op = {
-            win: new FileWindowBuffer(fd),
+            win: new FileWindowBuffer(readAt),
             totalReadLength,
             minPos: fileSize - totalReadLength,
             lastPos: fileSize,
@@ -311,7 +351,7 @@ const StreamZip = function (config) {
 
     function readEntries() {
         op = {
-            win: new FileWindowBuffer(fd),
+            win: new FileWindowBuffer(readAt),
             pos: centralDirectory.offset,
             chunkSize,
             entriesLeft: centralDirectory.volumeEntries,
@@ -345,7 +385,7 @@ const StreamZip = function (config) {
                     return;
                 }
                 entry.read(buffer, bufferPos, textDecoder);
-                if (!config.skipEntryNameValidation) {
+                if (!skipEntryNameValidation) {
                     entry.validateName();
                 }
                 if (entries) {
@@ -393,7 +433,7 @@ const StreamZip = function (config) {
                     return callback(err);
                 }
                 const offset = dataOffset(entry);
-                let entryStream = new EntryDataReaderStream(fd, offset, entry.compressedSize);
+                let entryStream = new EntryDataReaderStream(readAt, offset, entry.compressedSize);
                 if (entry.method === consts.STORED) {
                     // nothing to do
                 } else if (entry.method === consts.DEFLATED) {
@@ -426,7 +466,7 @@ const StreamZip = function (config) {
             throw err;
         }
         let data = Buffer.alloc(entry.compressedSize);
-        new FsRead(fd, data, 0, entry.compressedSize, dataOffset(entry), (e) => {
+        new FsRead(readAt, data, 0, entry.compressedSize, dataOffset(entry), (e) => {
             err = e;
         }).read(true);
         if (err) {
@@ -460,14 +500,14 @@ const StreamZip = function (config) {
         if (!entry.isFile) {
             return callback(new Error('Entry is not file'));
         }
-        if (!fd) {
+        if (!fd && !bytes) {
             return callback(new Error('Archive closed'));
         }
         if (entry.offset > fileSize) {
             return callback(new Error('Invalid entry offset'));
         }
         const buffer = Buffer.alloc(consts.LOCHDR);
-        new FsRead(fd, buffer, 0, buffer.length, entry.offset, (err) => {
+        new FsRead(readAt, buffer, 0, buffer.length, entry.offset, (err) => {
             if (err) {
                 return callback(err);
             }
@@ -513,7 +553,7 @@ const StreamZip = function (config) {
                         return callback(err);
                     }
                     if (errThrown) {
-                        fs.close(fd, () => {
+                        fs.close(fdFile, () => {
                             callback(errThrown);
                         });
                         return;
@@ -634,6 +674,7 @@ const StreamZip = function (config) {
     this.close = function (callback) {
         if (closed || !fd) {
             closed = true;
+            bytes = null;
             if (callback) {
                 callback();
             }
@@ -953,8 +994,8 @@ class ZipEntry {
 }
 
 class FsRead {
-    constructor(fd, buffer, offset, length, position, callback) {
-        this.fd = fd;
+    constructor(readAt, buffer, offset, length, position, callback) {
+        this.readAt = readAt;
         this.buffer = buffer;
         this.offset = offset;
         this.length = length;
@@ -971,8 +1012,7 @@ class FsRead {
         if (sync) {
             let bytesRead = 0;
             try {
-                bytesRead = fs.readSync(
-                    this.fd,
+                bytesRead = this.readAt(
                     this.buffer,
                     this.offset + this.bytesRead,
                     this.length - this.bytesRead,
@@ -983,8 +1023,7 @@ class FsRead {
             }
             this.readCallback(sync, err, err ? bytesRead : null);
         } else {
-            fs.read(
-                this.fd,
+            this.readAt(
                 this.buffer,
                 this.offset + this.bytesRead,
                 this.length - this.bytesRead,
@@ -1008,10 +1047,10 @@ class FsRead {
 }
 
 class FileWindowBuffer {
-    constructor(fd) {
+    constructor(readAt) {
         this.position = 0;
         this.buffer = Buffer.alloc(0);
-        this.fd = fd;
+        this.readAt = readAt;
         this.fsOp = null;
     }
 
@@ -1027,7 +1066,7 @@ class FileWindowBuffer {
             this.buffer = Buffer.alloc(length);
         }
         this.position = pos;
-        this.fsOp = new FsRead(this.fd, this.buffer, 0, length, this.position, callback).read();
+        this.fsOp = new FsRead(this.readAt, this.buffer, 0, length, this.position, callback).read();
     }
 
     expandLeft(length, callback) {
@@ -1037,7 +1076,7 @@ class FileWindowBuffer {
         if (this.position < 0) {
             this.position = 0;
         }
-        this.fsOp = new FsRead(this.fd, this.buffer, 0, length, this.position, callback).read();
+        this.fsOp = new FsRead(this.readAt, this.buffer, 0, length, this.position, callback).read();
     }
 
     expandRight(length, callback) {
@@ -1045,7 +1084,7 @@ class FileWindowBuffer {
         const offset = this.buffer.length;
         this.buffer = Buffer.concat([this.buffer, Buffer.alloc(length)]);
         this.fsOp = new FsRead(
-            this.fd,
+            this.readAt,
             this.buffer,
             offset,
             length,
@@ -1063,7 +1102,7 @@ class FileWindowBuffer {
         }
         this.position += shift;
         this.fsOp = new FsRead(
-            this.fd,
+            this.readAt,
             this.buffer,
             this.buffer.length - shift,
             shift,
@@ -1074,9 +1113,9 @@ class FileWindowBuffer {
 }
 
 class EntryDataReaderStream extends stream.Readable {
-    constructor(fd, offset, length) {
+    constructor(readAt, offset, length) {
         super();
-        this.fd = fd;
+        this.readAt = readAt;
         this.offset = offset;
         this.length = length;
         this.pos = 0;
@@ -1086,7 +1125,7 @@ class EntryDataReaderStream extends stream.Readable {
     _read(n) {
         const buffer = Buffer.alloc(Math.min(n, this.length - this.pos));
         if (buffer.length) {
-            fs.read(this.fd, buffer, 0, buffer.length, this.offset + this.pos, this.readCallback);
+            this.readAt(buffer, 0, buffer.length, this.offset + this.pos, this.readCallback);
         } else {
             this.push(null);
         }

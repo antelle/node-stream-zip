@@ -15,6 +15,12 @@ declare namespace StreamZip {
         fd?: number;
 
         /**
+         * A complete ZIP archive in a Buffer or Uint8Array, instead of file or fd.
+         * Keep the bytes unchanged until close().
+         */
+        buffer?: Uint8Array;
+
+        /**
          * You will be able to work with entries inside zip archive,
          * otherwise the only way to access them is entry event
          * @default true

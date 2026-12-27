@@ -166,11 +166,11 @@ module.exports.ok['zip64.zip'] = function (test) {
     const zip = new StreamZip({ file: 'test/special/zip64.zip' });
     zip.on('ready', () => {
         const internalZip = zip.entryDataSync('files.zip');
-        const filesZipTmp = basePathTmp + 'files.zip';
-        fs.writeFileSync(filesZipTmp, internalZip);
-        const filesZip = new StreamZip({ file: filesZipTmp, storeEntries: true });
+        const filesZip = new StreamZip({ buffer: internalZip });
         filesZip.on('ready', () => {
             test.equal(66667, filesZip.entriesCount);
+            filesZip.close();
+            zip.close();
             test.done();
         });
     });
@@ -202,6 +202,39 @@ module.exports.ok['fd'] = function (test) {
     zip.on('ready', () => {
         const actualEentryData = zip.entryDataSync('BSDmakefile').toString('utf8');
         test.equal(actualEentryData.substr(0, 4), 'all:');
+        test.done();
+    });
+};
+
+module.exports.ok['buffer'] = function (test) {
+    test.expect(3);
+    const buffer = fs.readFileSync('test/ok/store.zip');
+    const zip = new StreamZip({ buffer, chunkSize: 1024 });
+    zip.on('error', test.done);
+    zip.on('ready', () => {
+        const data = zip.entryDataSync('README.md');
+        assertBuffersEqual(test, data, fs.readFileSync(contentPath + 'README.md'), 'stored entry');
+        const original = Buffer.from(data);
+        data.fill(0);
+        test.deepEqual(zip.entryDataSync('README.md'), original);
+        zip.close(() => {
+            test.throws(() => zip.entryDataSync('README.md'), /Archive closed/);
+            test.done();
+        });
+    });
+};
+
+module.exports.ok['buffer with a maximum length comment'] = function (test) {
+    test.expect(2);
+    const archive = fs.readFileSync('test/special/tiny.zip');
+    const comment = Buffer.alloc(0xffff, 'a');
+    archive.writeUInt16LE(comment.length, archive.length - 2);
+    const zip = new StreamZip({ buffer: Buffer.concat([archive, comment]) });
+    zip.on('error', test.done);
+    zip.on('ready', () => {
+        test.equal(zip.comment, comment.toString());
+        test.ok(zip.entry('BSDmakefile'));
+        zip.close();
         test.done();
     });
 };
@@ -240,6 +273,58 @@ module.exports.ok['encoding-cp1252'] = function (test) {
 };
 
 module.exports.error = {};
+module.exports.error['buffer options'] = function (test) {
+    const buffer = Buffer.alloc(0);
+    test.throws(() => new StreamZip({ buffer: 'archive.zip' }), TypeError);
+    test.throws(() => new StreamZip({ buffer, file: 'archive.zip' }), TypeError);
+    test.throws(() => new StreamZip({ buffer, fd: 3 }), TypeError);
+    const zip = new StreamZip({ buffer });
+    zip.on('error', (err) => {
+        test.equal(err.message, 'Archive read error');
+        zip.close();
+        test.done();
+    });
+};
+
+module.exports.error['buffer extraction before output opens'] = function (test) {
+    test.expect(4);
+    const buffer = fs.readFileSync('test/err/bad_crc.zip');
+    const zip = new StreamZip({ buffer });
+    zip.on('error', test.done);
+    zip.on('ready', () => {
+        const stream = zip.stream.bind(zip);
+        const expected = zip.entryDataSync('README.md');
+        const outputFd = 42;
+        const closed = [];
+        let entryStream;
+        zip.stream = (entry, callback) => {
+            stream(entry, (err, stm) => {
+                entryStream = stm;
+                callback(err, stm);
+            });
+        };
+        StreamZip.setFs({
+            ...fs,
+            open(file, flags, callback) {
+                // Complete the output open only after extract has seen the CRC error.
+                entryStream.once('error', () => callback(null, outputFd));
+            },
+            close(fd, callback) {
+                closed.push(fd);
+                callback();
+            },
+        });
+        zip.extract('doc/api_assets/logo.svg', testPathTmp + 'logo.svg', (err) => {
+            StreamZip.setFs(fs);
+            test.equal(err.message, 'Invalid CRC');
+            test.strictEqual(closed.length, 1, 'close exactly once');
+            test.strictEqual(closed[0], outputFd, 'close the output descriptor');
+            test.deepEqual(zip.entryDataSync('README.md'), expected);
+            zip.close();
+            test.done();
+        });
+    });
+};
 module.exports.error['enc_aes.zip'] = function (test) {
     test.expect(1);
     const zip = new StreamZip({ file: 'test/err/enc_aes.zip' });
@@ -482,6 +567,25 @@ module.exports['async.entryData'] = async (test) => {
     const data = await zip.entryData('README.md');
     test.ok(data);
     test.ok(data.toString().includes('Evented I/O for V8 javascript'));
+    test.done();
+};
+
+module.exports['async.Uint8Array view'] = async (test) => {
+    const archive = fs.readFileSync('test/ok/normal.zip');
+    const other = fs.readFileSync('test/special/tiny.zip');
+    const bytes = Buffer.concat([other, archive, other]);
+    const view = new Uint8Array(bytes.buffer, bytes.byteOffset + other.length, archive.length);
+    const zip = new StreamZip.async({ buffer: view });
+    const entries = [];
+    zip.on('entry', (entry) => entries.push(entry.name));
+    test.equal(await zip.entriesCount, 10);
+    test.equal(entries.length, 10);
+    const data = await zip.entryData('README.md');
+    assertBuffersEqual(test, data, fs.readFileSync(contentPath + 'README.md'), 'deflated entry');
+    const out = testPathTmp + 'BSDmakefile';
+    await zip.extract('BSDmakefile', out);
+    assertFilesEqual(test, contentPath + 'BSDmakefile', out);
+    await zip.close();
     test.done();
 };
 

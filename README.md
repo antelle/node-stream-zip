@@ -35,6 +35,14 @@ const StreamZip = require('node-stream-zip');
 const zip = new StreamZip.async({ file: 'archive.zip' });
 ```
 
+Read a nested ZIP directly from memory
+```javascript
+const buffer = await zip.entryData('nested.zip');
+const inner = new StreamZip.async({ buffer });
+const data = await inner.entryData('README.md');
+await inner.close();
+```
+
 Stream one entry to stdout
 ```javascript
 const stm = await zip.stream('path/inside/zip.txt');
@@ -193,6 +201,7 @@ zip.on('entry', entry => {
 ## Options
 
 You can pass these options to the constructor
+- `buffer` - a complete ZIP archive in a Node.js `Buffer` or `Uint8Array`, as an alternative to `file` or `fd`. Both APIs read directly from the supplied view. Keep its contents unchanged until you close the archive.
 - `storeEntries: true` - you will be able to work with entries inside zip archive, otherwise the only way to access them is `entry` event
 - `skipEntryNameValidation: true` - by default, entry name is checked for malicious characters, like `../` or `c:\123`, pass this flag to disable validation errors
 - `nameEncoding: 'utf8'` - encoding used to decode file names, UTF8 by default
