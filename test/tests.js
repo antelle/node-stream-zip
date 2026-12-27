@@ -286,6 +286,45 @@ module.exports.error['buffer options'] = function (test) {
     });
 };
 
+module.exports.error['buffer extraction before output opens'] = function (test) {
+    test.expect(4);
+    const buffer = fs.readFileSync('test/err/bad_crc.zip');
+    const zip = new StreamZip({ buffer });
+    zip.on('error', test.done);
+    zip.on('ready', () => {
+        const stream = zip.stream.bind(zip);
+        const expected = zip.entryDataSync('README.md');
+        const outputFd = 42;
+        const closed = [];
+        let entryStream;
+        zip.stream = (entry, callback) => {
+            stream(entry, (err, stm) => {
+                entryStream = stm;
+                callback(err, stm);
+            });
+        };
+        StreamZip.setFs({
+            ...fs,
+            open(file, flags, callback) {
+                // Complete the output open only after extract has seen the CRC error.
+                entryStream.once('error', () => callback(null, outputFd));
+            },
+            close(fd, callback) {
+                closed.push(fd);
+                callback();
+            },
+        });
+        zip.extract('doc/api_assets/logo.svg', testPathTmp + 'logo.svg', (err) => {
+            StreamZip.setFs(fs);
+            test.equal(err.message, 'Invalid CRC');
+            test.strictEqual(closed.length, 1, 'close exactly once');
+            test.strictEqual(closed[0], outputFd, 'close the output descriptor');
+            test.deepEqual(zip.entryDataSync('README.md'), expected);
+            zip.close();
+            test.done();
+        });
+    });
+};
 module.exports.error['enc_aes.zip'] = function (test) {
     test.expect(1);
     const zip = new StreamZip({ file: 'test/err/enc_aes.zip' });
